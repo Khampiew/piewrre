@@ -2878,6 +2878,7 @@ const filteredQA=()=>QA.filter(q=>passHsk(q.hsk)&&(state.cat==null||q.cat===stat
 
 /* ---------- speech ---------- */
 const canSpeak="speechSynthesis" in window;
+const IS_IOS=/iPad|iPhone|iPod/.test(navigator.userAgent)||(navigator.platform==="MacIntel"&&navigator.maxTouchPoints>1);
 let zhVoice=null, voicesLoaded=false, noZhWarned=false;
 function pickVoice(){
   if(!canSpeak)return; const vs=speechSynthesis.getVoices()||[];
@@ -2912,25 +2913,25 @@ function speak(text,onend){
   u.onerror=ev=>{ if(ev&&(ev.error==="interrupted"||ev.error==="canceled")&&my!==speakToken)return; finish(); };
   curUtter=u;                        // keep a reference so Chrome doesn't garbage-collect it (onend would never fire)
   const wasBusy=speechSynthesis.speaking||speechSynthesis.pending;
-  speechSynthesis.cancel();
-  // Chrome/Safari drop an utterance spoken right after cancel(): wait a moment
-  setTimeout(()=>{
+  const start=()=>{
     if(my!==speakToken)return;
-    try{speechSynthesis.resume();}catch(_){}   // iOS/Chrome can get stuck in "paused"
+    try{ if(speechSynthesis.paused)speechSynthesis.resume(); }catch(_){}   // can get stuck in "paused"
     speechSynthesis.speak(u);
-    // Chrome stops long utterances after ~15 s unless nudged
     const ua=navigator.userAgent;
-    if(/Chrome/.test(ua)&&!/Android|Mobile/.test(ua))
+    // desktop Chrome stops long utterances after ~15 s unless nudged
+    if(/Chrome/.test(ua)&&!/Android|Mobile|CriOS/.test(ua)&&!IS_IOS)
       keepAlive=setInterval(()=>{ if(my!==speakToken||!speechSynthesis.speaking){clearInterval(keepAlive);return;} speechSynthesis.pause();speechSynthesis.resume(); },10000);
     // safety net: if the engine never reports end/error, move on once it is silent
     const est=Math.max(3000, u.text.length*(state.slow?500:330)+2000);
     const check=()=>{ if(my!==speakToken)return; if(!speechSynthesis.speaking&&!speechSynthesis.pending)finish(); else speakTimer=setTimeout(check,1000); };
     speakTimer=setTimeout(check,est);
-  }, wasBusy?120:20);
+  };
+  if(wasBusy)speechSynthesis.cancel();
+  // iPhone/iPad: speak() MUST run synchronously inside the tap, otherwise iOS blocks the audio.
+  // Desktop Chrome drops an utterance spoken right after cancel(), so only there wait a moment.
+  if(IS_IOS||!wasBusy)start(); else setTimeout(start,120);
 }
 function stopSpeak(){ speakToken++; clearSpeakTimers(); curUtter=null; if(canSpeak)speechSynthesis.cancel(); }
-// unlock audio on first touch (iOS Safari requires speech to start from a user gesture)
-if(canSpeak){ const unlock=()=>{ try{const u=new SpeechSynthesisUtterance(" ");u.volume=0;speechSynthesis.speak(u);}catch(_){} window.removeEventListener("pointerdown",unlock,true); }; window.addEventListener("pointerdown",unlock,true); }
 // pause audio when the tab is hidden, so it doesn't get stuck
 document.addEventListener("visibilitychange",()=>{ if(document.hidden&&canSpeak&&!queue)stopSpeak(); });
 
