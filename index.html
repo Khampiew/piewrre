@@ -2878,20 +2878,61 @@ const filteredQA=()=>QA.filter(q=>passHsk(q.hsk)&&(state.cat==null||q.cat===stat
 
 /* ---------- speech ---------- */
 const canSpeak="speechSynthesis" in window;
-let zhVoice=null;
+let zhVoice=null, voicesLoaded=false, noZhWarned=false;
 function pickVoice(){
-  if(!canSpeak)return; const vs=speechSynthesis.getVoices();
-  zhVoice=vs.find(v=>/zh[-_]CN/i.test(v.lang))||vs.find(v=>/^zh/i.test(v.lang)&&!/HK|TW/i.test(v.lang))||vs.find(v=>/^zh/i.test(v.lang))||null;
+  if(!canSpeak)return; const vs=speechSynthesis.getVoices()||[];
+  if(vs.length)voicesLoaded=true;
+  const zh=vs.filter(v=>/^(zh|cmn)/i.test((v.lang||"").replace("_","-")));
+  const isCN=v=>/^(zh|cmn)[-_](CN|Hans)/i.test(v.lang)||/mainland|普通话|Mandarin/i.test(v.name);
+  // prefer a local zh-CN voice (works offline, no delay), then any zh-CN, then zh but not HK/TW, then any zh
+  zhVoice=zh.find(v=>isCN(v)&&v.localService)||zh.find(isCN)||zh.find(v=>!/HK|TW|yue/i.test(v.lang))||zh[0]||null;
 }
-if(canSpeak){pickVoice();speechSynthesis.onvoiceschanged=pickVoice;}
+if(canSpeak){
+  pickVoice();
+  if(speechSynthesis.addEventListener)speechSynthesis.addEventListener("voiceschanged",pickVoice);
+  else speechSynthesis.onvoiceschanged=pickVoice;
+  // some browsers never fire voiceschanged: poll briefly
+  let tries=0; const poll=setInterval(()=>{pickVoice(); if(voicesLoaded||++tries>20)clearInterval(poll);},250);
+}
+let curUtter=null, speakToken=0, speakTimer=null, keepAlive=null;
+function clearSpeakTimers(){clearTimeout(speakTimer);clearInterval(keepAlive);speakTimer=keepAlive=null;}
 function speak(text,onend){
   if(!canSpeak){toast("เบราว์เซอร์นี้ไม่รองรับเสียงอ่าน");return;}
+  if(!text){if(onend)onend();return;}
+  if(!zhVoice)pickVoice();
+  if(voicesLoaded&&!zhVoice&&!noZhWarned){noZhWarned=true;toast("ไม่พบเสียงภาษาจีนในเครื่อง — โปรดติดตั้งเสียงภาษาจีนในการตั้งค่าระบบ");}
+  const my=++speakToken;            // callbacks from older (cancelled) utterances are ignored
+  clearSpeakTimers();
+  let done=false;
+  const finish=()=>{ if(done||my!==speakToken)return; done=true; clearSpeakTimers(); curUtter=null; if(onend)onend(); };
+  const u=new SpeechSynthesisUtterance(String(text).replace(/C区/g,"西区").replace(/\s*\/\s*/g,"，"));
+  u.lang=zhVoice?zhVoice.lang.replace("_","-"):"zh-CN"; if(zhVoice)u.voice=zhVoice;
+  u.rate=state.slow?0.7:1.0; u.pitch=1; u.volume=1;
+  u.onend=finish;
+  u.onerror=ev=>{ if(ev&&(ev.error==="interrupted"||ev.error==="canceled")&&my!==speakToken)return; finish(); };
+  curUtter=u;                        // keep a reference so Chrome doesn't garbage-collect it (onend would never fire)
+  const wasBusy=speechSynthesis.speaking||speechSynthesis.pending;
   speechSynthesis.cancel();
-  const u=new SpeechSynthesisUtterance(text.replace(/C区/g,"西区").replace(/\s*\/\s*/g,"，"));
-  u.lang="zh-CN"; if(zhVoice)u.voice=zhVoice; u.rate=state.slow?0.7:1.0;
-  if(onend){u.onend=onend;u.onerror=onend;}
-  speechSynthesis.speak(u);
+  // Chrome/Safari drop an utterance spoken right after cancel(): wait a moment
+  setTimeout(()=>{
+    if(my!==speakToken)return;
+    try{speechSynthesis.resume();}catch(_){}   // iOS/Chrome can get stuck in "paused"
+    speechSynthesis.speak(u);
+    // Chrome stops long utterances after ~15 s unless nudged
+    const ua=navigator.userAgent;
+    if(/Chrome/.test(ua)&&!/Android|Mobile/.test(ua))
+      keepAlive=setInterval(()=>{ if(my!==speakToken||!speechSynthesis.speaking){clearInterval(keepAlive);return;} speechSynthesis.pause();speechSynthesis.resume(); },10000);
+    // safety net: if the engine never reports end/error, move on once it is silent
+    const est=Math.max(3000, u.text.length*(state.slow?500:330)+2000);
+    const check=()=>{ if(my!==speakToken)return; if(!speechSynthesis.speaking&&!speechSynthesis.pending)finish(); else speakTimer=setTimeout(check,1000); };
+    speakTimer=setTimeout(check,est);
+  }, wasBusy?120:20);
 }
+function stopSpeak(){ speakToken++; clearSpeakTimers(); curUtter=null; if(canSpeak)speechSynthesis.cancel(); }
+// unlock audio on first touch (iOS Safari requires speech to start from a user gesture)
+if(canSpeak){ const unlock=()=>{ try{const u=new SpeechSynthesisUtterance(" ");u.volume=0;speechSynthesis.speak(u);}catch(_){} window.removeEventListener("pointerdown",unlock,true); }; window.addEventListener("pointerdown",unlock,true); }
+// pause audio when the tab is hidden, so it doesn't get stuck
+document.addEventListener("visibilitychange",()=>{ if(document.hidden&&canSpeak&&!queue)stopSpeak(); });
 
 /* auto-play / loop listening */
 function showPlayer(on){$("#player").hidden=!on;document.body.classList.toggle("playing-bar",on);}
@@ -2910,7 +2951,7 @@ function step(){
   $("#playerNow").innerHTML=`<b class="szh">${esc(it.text)}</b><b class="nozh">${esc(it.py)}</b>${esc(it.sub||"")} · ${queue.i+1}/${queue.items.length} · วนซ้ำ`;
   speak(it.text,()=>{ if(!queue)return; queue.i++; setTimeout(step,it.gap||700); });
 }
-function stopQueue(){queue=null;if(canSpeak)speechSynthesis.cancel();showPlayer(false);document.querySelectorAll(".playing").forEach(e=>e.classList.remove("playing"));}
+function stopQueue(){queue=null;stopSpeak();showPlayer(false);document.querySelectorAll(".playing").forEach(e=>e.classList.remove("playing"));}
 
 /* ---------- small UI helpers ---------- */
 let toastT;
